@@ -1026,6 +1026,8 @@ function paint() {
 }
 
 // ===== 图表交互:滚轮缩放、拖动、双指缩放、点按 =====
+let paintRaf = 0;
+const paintSoon = () => { if (!paintRaf) paintRaf = requestAnimationFrame(() => { paintRaf = 0; paint(); }); };   // 鼠标/手指移动时,每帧最多重画一次,画图更跟手
 function bindChart() {
   const cv = $('#cv'); cv.style.touchAction = 'pan-y'; cv.style.cursor = 'crosshair';
   const pos = e => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
@@ -1038,14 +1040,14 @@ function bindChart() {
   cv.addEventListener('pointermove', e => {
     if (!V) return; const q = pos(e), had = ptr.map.has(e.pointerId); if (had) ptr.map.set(e.pointerId, q);
     if (ptr.pinch && ptr.map.size === 2) {
-      const [a, b] = [...ptr.map.values()], d = Math.hypot(a.x - b.x, a.y - b.y); if (d > 5) { zoomAt(ptr.pinch.d / d, (a.x + b.x) / 2); ptr.pinch.d = d; } ptr.moved = true; state.hover = -1; paint();
+      const [a, b] = [...ptr.map.values()], d = Math.hypot(a.x - b.x, a.y - b.y); if (d > 5) { zoomAt(ptr.pinch.d / d, (a.x + b.x) / 2); ptr.pinch.d = d; } ptr.moved = true; state.hover = -1; paintSoon();
     } else if (draw.drag && had) {
       if (Math.hypot(q.x - draw.drag.q0.x, q.y - draw.drag.q0.y) > 3) ptr.moved = true;
-      if (ptr.moved) { dwDragMove(q); state.hover = -1; paint(); }
+      if (ptr.moved) { dwDragMove(q); state.hover = -1; paintSoon(); }
     } else if (ptr.drag && had && (e.pointerType !== 'mouse' || (e.buttons & 1))) {
       const dx = q.x - ptr.drag.x; if (Math.abs(dx) > 3) ptr.moved = true;
-      if (ptr.moved) { cv.style.cursor = 'grabbing'; state.hover = -1; view.start = ptr.drag.start - dx / (plotW() / view.count); clampView(); paint(); }
-    } else if (e.pointerType === 'mouse') { ptr.mx = q.x; ptr.my = q.y; state.hover = idxAt(q.x); paint(); }
+      if (ptr.moved) { cv.style.cursor = 'grabbing'; state.hover = -1; view.start = ptr.drag.start - dx / (plotW() / view.count); clampView(); paintSoon(); }
+    } else if (e.pointerType === 'mouse') { ptr.mx = q.x; ptr.my = q.y; state.hover = idxAt(q.x); paintSoon(); }
   });
   const up = e => {
     if (!V) return; ptr.map.delete(e.pointerId); cv.style.cursor = 'crosshair';
@@ -1080,27 +1082,49 @@ function bindChart() {
 }
 
 // ===== 画图工具(基础版):趋势线、射线、水平线、垂直线、矩形、斐波那契回撤 =====
-// 每条画线只记录「第几根K线的时间 + 价格」,所以放大缩小、数据刷新后仍然贴在原位;按「股票 + 周期」存在本浏览器里(不上传)。
+// 每条画线只记录「时间 + 价格」(时间精确到分钟,不吸附到某根K线),所以放大缩小、数据刷新后仍然贴在原位,也可以画到最新K线右边的未来区域。
+// 日K、周K、月K、季K、年K 共用同一份画线(同一只股票);分钟线各自单独存。存在本浏览器里(不上传)。
 const DW_TOOLS = [['cur', '光标'], ['trend', '趋势线'], ['ray', '射线'], ['hline', '水平线'], ['vline', '垂直线'], ['rect', '矩形'], ['fib', '斐波那契'], ['measure', '测量']];
 const DW_COLORS = ['#4c8dff', '#f5c542', '#b57bee', '#e6edf3'], DW_FIB = [0, .236, .382, .5, .618, .786, 1], DW_MAX = 60;
 const draw = { meas: null, tool: 'cur', color: store.get('dwColor', DW_COLORS[0]), pend: null, sel: null, key: '', list: [] };
 const dwOk = d => d && typeof d.id === 'string' && ['trend', 'ray', 'hline', 'vline', 'rect', 'fib'].includes(d.type) && d.a && typeof d.a.t === 'string' && Number.isFinite(d.a.p)
   && (['hline', 'vline'].includes(d.type) || (d.b && typeof d.b.t === 'string' && Number.isFinite(d.b.p)));
 function dwList() {
-  const k = 'dw|' + state.sel + '|' + state.period;
-  if (draw.key !== k) { draw.key = k; const l = store.get(k, []); draw.list = Array.isArray(l) ? l.filter(dwOk).slice(-DW_MAX) : []; draw.pend = null; draw.sel = null; draw.meas = null; }
+  const k = 'dw|' + state.sel + '|' + (isIntra(state.period) ? state.period : '*');
+  if (draw.key !== k) {
+    draw.key = k; let l = store.get(k, null);
+    if (l === null && !isIntra(state.period)) {   // 第一次用共享画线:把以前按周期分开存的画线(日/周/月/季/年)合并进来
+      const seen = new Set(); l = [];
+      Object.keys(PERIODS).forEach(p => { const o = store.get('dw|' + state.sel + '|' + p, []); (Array.isArray(o) ? o : []).forEach(d => { if (dwOk(d) && !seen.has(d.id)) { seen.add(d.id); l.push(d); } }); });
+      l = l.slice(-DW_MAX); if (l.length) store.set(k, l);
+    }
+    draw.list = Array.isArray(l) ? l.filter(dwOk).slice(-DW_MAX) : []; draw.pend = null; draw.sel = null; draw.meas = null; }
   return draw.list;
 }
 const dwSave = () => store.set(draw.key, draw.list);
-function dwIdx(t) {   // 画线端点的时间 → 当前K线序号(找不到就取最近的一根)
-  const B = V.bars; let lo = 0, hi = B.length - 1; if (hi < 0) return 0; if (t >= B[hi].t) return hi;
-  while (lo < hi) { const m = (lo + hi) >> 1; B[m].t >= t ? hi = m : lo = m + 1; } return lo;
+const dwMs = t => { let x = String(t).replace(' ', 'T'); if (x.length === 10) x += 'T00:00'; return Date.parse(x + 'Z'); };
+function dwTm() {   // 当前K线的时间戳(毫秒)、最近 20 根的平均间隔、第一根的间隔
+  const B = V.bars, n = B.length; if (V._tm && V._tm.length === n) return V._tm;
+  const Tm = B.map(b => dwMs(b.t)); Tm.spL = n > 1 ? (Tm[n - 1] - Tm[Math.max(0, n - 21)]) / (Math.min(20, n - 1) || 1) : 864e5; Tm.sp0 = n > 1 ? Tm[1] - Tm[0] : 864e5;
+  return (V._tm = Tm);
 }
-function dwPoint(x, y) {   // 鼠标位置 → {时间, 价格};靠近开高低收时自动吸附
-  const p = V && V.L && V.L.panels.find(q => q.id === 'price'); if (!p || !p.Yf || !p.inv || y < p.y + p.head || y > p.y + p.h - 4) return null;
-  const b = V.bars[idxAt(x)]; if (!b) return null;
-  let price = p.inv(y), best = 12; [b.o, b.h, b.l, b.c].forEach(v => { const d = Math.abs(p.Yf(v) - y); if (d < best) { best = d; price = v; } });
-  return { t: b.t, p: price };
+function dwIdx(t) {   // 画线端点的时间 → 小数的K线位置(第 i 根的中心 = i);超出现有K线范围时按平均间隔向两边外推
+  const Tm = dwTm(), n = Tm.length, ms = dwMs(t); if (!n || !Number.isFinite(ms)) return 0;
+  if (ms <= Tm[0]) return (ms - Tm[0]) / Tm.sp0;
+  if (ms >= Tm[n - 1]) return n - 1 + (ms - Tm[n - 1]) / Tm.spL;
+  let lo = 0, hi = n - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; Tm[m] <= ms ? lo = m : hi = m; }
+  return lo + (ms - Tm[lo]) / ((Tm[hi] - Tm[lo]) || 1);
+}
+function dwTime(ix) {   // 小数的K线位置 → 时间字符串(精确到分钟)
+  const Tm = dwTm(), n = Tm.length; let ms;
+  if (ix <= 0) ms = Tm[0] + ix * Tm.sp0; else if (ix >= n - 1) ms = Tm[n - 1] + (ix - (n - 1)) * Tm.spL;
+  else { const i = Math.floor(ix); ms = Tm[i] + (ix - i) * (Tm[i + 1] - Tm[i]); }
+  return new Date(Math.round(ms / 60000) * 60000).toISOString().slice(0, 16);
+}
+function dwPoint(x, y, free) {   // 鼠标位置 → {时间, 价格};完全自由,不吸附。free=true 时不要求鼠标还在价格图里(拖动中用)
+  const p = V && V.L && V.L.panels.find(q => q.id === 'price'); if (!p || !p.inv || (!free && (y < p.y || y > p.y + p.h))) return null;
+  const ix = view.start + (x - PL) / (plotW() / view.count) - .5;
+  return { t: dwTime(ix), p: Math.max(0, p.inv(y)) };
 }
 function dwAdd(o) {
   const l = dwList(); if (l.length >= DW_MAX) l.shift();
@@ -1138,15 +1162,14 @@ function dwGrab(q, kind) {   // 选中一条线后:按住端点 = 调整,按住�
 function dwDragMove(q) {
   const g = draw.drag, d = dwList().find(x => x.id === g.id); if (!d) return;
   if (g.mode === 'a' || g.mode === 'b') {
-    const P0 = V.L.panels.find(p => p.id === 'price'), pt = P0 && dwPoint(q.x, Math.max(P0.y + P0.head, Math.min(P0.y + P0.h - 4, q.y))); if (!pt) return;   // 拖出价格区域时贴着边缘
+    const pt = dwPoint(q.x, q.y, true); if (!pt) return;
     if (d.type === 'hline') d.a = { t: g.orig.a.t, p: pt.p }; else if (d.type === 'vline') d.a = { t: pt.t, p: g.orig.a.p }; else d[g.mode] = pt;
     return;
   }
   const P = V.L.panels.find(p => p.id === 'price'); if (!P || !P.inv) return;
-  const n = V.bars.length, ia = dwIdx(g.orig.a.t), ib = g.orig.b ? dwIdx(g.orig.b.t) : ia, dpx = plotW() / view.count;
-  const di = Math.max(-Math.min(ia, ib), Math.min(n - 1 - Math.max(ia, ib), Math.round((q.x - g.q0.x) / dpx))), dp = P.inv(q.y) - P.inv(g.q0.y);
-  const mv = (o, i) => ({ t: V.bars[i + di].t, p: Math.max(0, o.p + dp) });
-  d.a = mv(g.orig.a, ia); if (g.orig.b) d.b = mv(g.orig.b, ib);
+  const dx = (q.x - g.q0.x) / (plotW() / view.count), dp = P.inv(q.y) - P.inv(g.q0.y);
+  const mv = o => ({ t: dwTime(dwIdx(o.t) + dx), p: Math.max(0, o.p + dp) });
+  d.a = mv(g.orig.a); if (g.orig.b) d.b = mv(g.orig.b);
 }
 function dwTools() {
   { const cv = $('#cv'); if (cv) cv.style.touchAction = draw.sel ? 'none' : 'pan-y'; }   // 选中画线时,手指拖动端点不会触发页面滚动
@@ -1171,9 +1194,9 @@ document.addEventListener('click', e => {
   closePops(); dwTools(); if (V) paint();
 });
 function fmtSpan(a, b, intra) {   // 两根K线之间的时间跨度(大白话)
-  const ms = Math.abs(Date.parse(b.replace(' ', 'T')) - Date.parse(a.replace(' ', 'T'))); if (!Number.isFinite(ms)) return '';
+  const ms = Math.abs(dwMs(b) - dwMs(a)); if (!Number.isFinite(ms)) return '';
   const m = Math.round(ms / 60000), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60), mi = m % 60;
-  if (!intra) return d + ' 天'; return (d ? d + ' 天 ' : '') + (h ? h + ' 小时 ' : '') + (mi || (!d && !h) ? mi + ' 分钟' : '');
+  if (!intra) return Math.round(ms / 864e5) + ' 天'; return (d ? d + ' 天 ' : '') + (h ? h + ' 小时 ' : '') + (mi || (!d && !h) ? mi + ' 分钟' : '');
 }
 function drawMeasure(ctx, g, A, B2) {   // 测量工具:价格差、百分比、K线根数、时间跨度、成交量(类似 TradingView)
   const { X, Y, top, bot, W, PL, PR } = g, R = W - PR, ia = dwIdx(A.t), ib = dwIdx(B2.t);
@@ -1186,8 +1209,8 @@ function drawMeasure(ctx, g, A, B2) {   // 测量工具:价格差、百分比、
   if (Math.abs(yb - ya) > 3) arrow(mx, ya, mx, yb);
   if (Math.abs(xb - xa) > 3) arrow(xa, my, xb, my);
   ctx.globalAlpha = 1; [[xa, ya], [xb, yb]].forEach(([x, y]) => { ctx.beginPath(); ctx.arc(x, y, 3.5, 0, 7); ctx.fill(); });
-  const lo = Math.min(ia, ib), hi = Math.max(ia, ib); let vol = 0; for (let i = lo; i <= hi; i++) vol += V.bars[i].v || 0;
-  const l1 = `${diff >= 0 ? '+' : ''}${fmt(diff, dec)} (${diff >= 0 ? '+' : ''}${fmt(pct, 2)}%)`, bars = hi - lo, span = fmtSpan(V.bars[lo].t, V.bars[hi].t, isIntra(state.period));
+  const lo = Math.min(ia, ib), hi = Math.max(ia, ib), nb = V.bars.length; let vol = 0; for (let i = Math.max(0, Math.ceil(lo)); i <= Math.min(nb - 1, Math.floor(hi)); i++) vol += V.bars[i].v || 0;
+  const l1 = `${diff >= 0 ? '+' : ''}${fmt(diff, dec)} (${diff >= 0 ? '+' : ''}${fmt(pct, 2)}%)`, bars = Math.round(hi - lo), span = fmtSpan(A.t, B2.t, isIntra(state.period));
   const l2 = `${bars} 根K线${span ? ' · ' + span : ''}${vol > 0 ? ' · 量 ' + big(vol) : ''}`;
   ctx.font = 'bold 12px -apple-system,"PingFang SC",sans-serif'; const w1 = ctx.measureText(l1).width; ctx.font = '11px -apple-system,"PingFang SC",sans-serif'; const w2 = ctx.measureText(l2).width;
   const bw2 = Math.max(w1, w2) + 16, bh = 38; let bx = mx - bw2 / 2, by = yb < ya ? y0 - bh - 8 : y1 + 8;   // 涨:标签在上方;跌:在下方
@@ -1201,7 +1224,7 @@ function drawUser(ctx, g) {   // 在价格图上画出所有画线(已经处于�
   V.dgeo = [];
   if (draw.meas) drawMeasure(ctx, g, draw.meas.a, draw.meas.b);
   if (draw.pend) {   // 画到一半:虚线跟着鼠标;还没有鼠标位置(手机)就只画第一个点
-    const q = ptr.mx >= 0 && ptr.my >= 0 ? dwPoint(ptr.mx, ptr.my) : null;
+    const q = ptr.mx >= 0 && ptr.my >= 0 ? dwPoint(ptr.mx, ptr.my, true) : null;
     if (q && draw.pend.type === 'measure') drawMeasure(ctx, g, draw.pend.a, q);
     else if (q) items.push({ d: { type: draw.pend.type, a: draw.pend.a, b: q, color: draw.color }, pending: true });
     else { ctx.save(); ctx.fillStyle = draw.color; ctx.beginPath(); ctx.arc(X(dwIdx(draw.pend.a.t)), Y(draw.pend.a.p), 4, 0, 7); ctx.fill(); ctx.restore(); }
